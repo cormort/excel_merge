@@ -229,6 +229,16 @@ const ExcelViewer = (() => {
                cellChars.slice(0, 4).join('') === fundChars.slice(0, 4).join('');
     }
 
+    // 儲存格文字就是哪個基金（只認完全相同或別名，不做模糊比對），不是基金回傳 ''
+    function exactFund(cellText) {
+        const cell = (cellText || '').trim();
+        if (getActiveFundList().includes(cell)) return cell;
+        return (state.compareMode !== 'custom' && state.fundAliasMap[cell]) || '';
+    }
+
+    // 名稱欄以外有沒有填不是 0 的數字
+    const hasNumber = (cells, nameCol) => cells.some((v, c) => c !== nameCol && utils.toNumberOrNull(v));
+
     function escHtml(str) {
         return String(str ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     }
@@ -251,7 +261,7 @@ const ExcelViewer = (() => {
                 <td class="map-col-num">${idx + 1}</td>
                 <td class="map-col-file" title="${escHtml(info.filename)}">${escHtml(info.filename)}</td>
                 <td class="map-col-fund">${fundNames}</td>
-                <td class="map-col-rows">${info.rows.length}</td>
+                <td class="map-col-rows">${info.rows.filter(r => !r.hiddenRow).length}</td>
             </tr>`;
         }).join('');
 
@@ -259,7 +269,7 @@ const ExcelViewer = (() => {
         if (elements.stepMapping) elements.stepMapping.classList.toggle('hidden', !hasFiles);
         if (elements.topBarActions) elements.topBarActions.classList.toggle('hidden', !hasFiles);
         if (elements.statTableCount) elements.statTableCount.textContent = state.fileInfos.length;
-        if (elements.statRowCount) elements.statRowCount.textContent = state.fileInfos.reduce((s, f) => s + f.rows.length, 0);
+        if (elements.statRowCount) elements.statRowCount.textContent = state.fileInfos.reduce((s, f) => s + f.rows.filter(r => !r.hiddenRow).length, 0);
     }
 
     // --- Stage 2: 彙整面板 (Aggregation) ---
@@ -283,8 +293,11 @@ const ExcelViewer = (() => {
                 const info = state.fileInfos[idx];
                 if (!info || !info.detectedFunds.includes(standardFund)) continue;
 
+                const isOwn = cells => cellMatchesFund((cells[matchColIdx] || '').trim(), standardFund);
+                const ownVisible = info.rows.some(cells => !cells.hiddenRow && isOwn(cells));
                 info.rows.forEach(cells => {
-                    const needsReview = !cellMatchesFund((cells[matchColIdx] || '').trim(), standardFund);
+                    const needsReview = !isOwn(cells);
+                    if (cells.hiddenRow && (needsReview || ownVisible || !hasNumber(cells, matchColIdx))) return;
                     aggregated.push({
                         standardFund,
                         sourceFile: info.filename,
@@ -343,6 +356,24 @@ const ExcelViewer = (() => {
         renderReconcile();
     }
 
+    // 檔案裡有填數字、但沒有任何一列被保留的基金 → [{ file, items: ['基金（第 N 列）'], unknown }]；unknown = 檔名認不出基金，整份沒有列入
+    function findUnkeptFunds() {
+        const col = parseInt(state.matchColumn, 10) - 1;
+        const kept = new Set(state.aggregatedRows.filter(r => !r.checked).map(r => exactFund(r.cells[col]) || r.standardFund));
+        return state.fileInfos.map(info => {
+            const unknown = !info.detectedFunds.length;
+            if (!unknown && !state.aggSourceFiles.includes(info.filename)) return null; // 使用者自己取消勾選的檔案
+            const items = [];
+            info.rows.forEach(cells => {
+                const fund = exactFund(cells[col]);
+                if (cells.hiddenRow || !fund || kept.has(fund) || !hasNumber(cells, col)) return;
+                const at = state.aggregatedRows.findIndex(r => r.cells === cells);
+                items.push(fund + (at >= 0 ? `（第 ${at + 1} 列）` : unknown ? '' : '（已刪除）'));
+            });
+            return items.length || unknown ? { file: info.filename, items, unknown } : null;
+        }).filter(Boolean);
+    }
+
     // 逐檔勾稽：每個勾選的檔案最後保留幾列（未勾選刪除的列），0 列的檔案要回頭查
     function renderReconcile() {
         if (!elements.aggReconcile) return;
@@ -351,11 +382,17 @@ const ExcelViewer = (() => {
         const files = state.aggSourceFiles;
         const empty = files.filter(f => !kept[f]);
         const total = Object.values(kept).reduce((a, b) => a + b, 0);
-        elements.aggReconcile.classList.toggle('reconcile-warn', empty.length > 0);
+        const unkept = findUnkeptFunds(), unknown = unkept.filter(u => u.unknown), dropped = unkept.filter(u => !u.unknown);
+        const hiddenKept = state.aggregatedRows.filter(r => !r.checked && r.cells.hiddenRow);
+        const line = u => escHtml(u.file + (u.items.length ? '：' + u.items.join('、') : ''));
+        elements.aggReconcile.classList.toggle('reconcile-warn', empty.length + unkept.length + hiddenKept.length > 0);
         elements.aggReconcile.innerHTML = `勾稽：勾選 <strong>${files.length}</strong> 個檔，保留 <strong>${total}</strong> 列。`
             + (empty.length
                 ? `<br>⚠️ 下列 <strong>${empty.length}</strong> 個檔沒有保留任何列，請確認檔內基金名稱或比對欄位：<br>${empty.map(escHtml).join('<br>')}`
-                : '每個檔都至少保留 1 列。');
+                : '每個檔都至少保留 1 列。')
+            + (dropped.length ? `<br>⚠️ 下列基金有資料但沒有保留，要留的請取消勾選（已刪除的先按復原）：<br>${dropped.map(line).join('<br>')}` : '')
+            + (hiddenKept.length ? `<br>⚠️ 下列基金在原檔是隱藏列，已讀入並保留，請確認要不要彙整：<br>${hiddenKept.map(r => escHtml(`${r.sourceFile}：${r.standardFund}`)).join('<br>')}` : '')
+            + (unknown.length ? `<br>⚠️ 下列 <strong>${unknown.length}</strong> 個檔的檔名認不出基金，整份沒有列入，請把檔名改成含基金名稱再匯入：<br>${unknown.map(line).join('<br>')}` : '');
     }
 
     function deleteCheckedAggregatedRows() {
@@ -367,16 +404,51 @@ const ExcelViewer = (() => {
         undoManager.push(`刪除 ${removed} 筆彙整資料`, () => { state.aggregatedRows = backup; renderAggregationPanel(); });
     }
 
+    // 各檔的欄對到同一欄：以最多列採用的表頭為準；欄數相同照「欄位 N＋表頭文字」，
+    // 欄數不同（有人插欄、藏欄）改依表頭文字對，對不到的欄插在它原本左邊那欄的後面
+    function alignHeaders(rows) {
+        const count = new Map();
+        rows.forEach(r => { const k = JSON.stringify(r.headers); count.set(k, (count.get(k) || 0) + 1); });
+        const base = JSON.parse([...count].sort((a, b) => b[1] - a[1])[0]?.[0] || '[]');
+        const text = h => h.replace(/^\(欄位 \d+\)\s*/, '');
+        const headers = base.map((h, i) => ({ key: i, label: h }));
+        const cache = new Map();
+        const keysOf = row => {
+            const id = JSON.stringify(row.headers);
+            if (cache.has(id)) return cache.get(id);
+            const used = new Set();
+            let prev = -1;
+            const keys = row.headers.map(h => {
+                let at = -1;
+                const same = row.headers.length === base.length;
+                if (!same && text(h)) at = headers.findIndex(x => !used.has(x.key) && text(x.label) === text(h));
+                else at = headers.findIndex(x => !used.has(x.key) && x.label === h);
+                if (at < 0) {
+                    at = prev + 1;
+                    headers.splice(at, 0, { key: headers.length, label: h });
+                }
+                prev = at;
+                used.add(headers[at].key);
+                return headers[at].key;
+            });
+            cache.set(id, keys);
+            return keys;
+        };
+        rows.forEach(keysOf);
+        return { headers, keysOf };
+    }
+
     // --- Checklist 匯出 ---
     function exportAggregatedRows() {
         const validRows = state.aggregatedRows.filter(r => !r.checked);
 
-        // 收集所有表頭聯集
-        const unionHeaders = Array.from(new Set(validRows.flatMap(r => r.headers)));
-        const exportData = [['標準基金', '繳交狀態', '來源檔案', ...unionHeaders]];
+        const { headers: unionHeaders, keysOf } = alignHeaders(validRows);
+        const exportData = [['標準基金', '繳交狀態', '來源檔案', ...unionHeaders.map(h => h.label)]];
 
         const dataByFund = {};
-        validRows.forEach(row => { (dataByFund[row.standardFund] ||= []).push(row); });
+        // 保留的列寫的是別的基金時，算在那個基金，不算檔名的基金
+        const col = parseInt(state.matchColumn, 10) - 1;
+        validRows.forEach(row => { (dataByFund[exactFund(row.cells[col]) || row.standardFund] ||= []).push(row); });
 
         // ⭐ Checklist 核心：巡覽有效基金清單，沒資料的基金也列出
         getActiveFundList().forEach(standardFund => {
@@ -384,8 +456,8 @@ const ExcelViewer = (() => {
             if (fundRows) {
                 fundRows.forEach(row => {
                     const cellMap = {};
-                    row.headers.forEach((h, i) => { cellMap[h] = row.cells[i] ?? ''; });
-                    exportData.push([standardFund, '✅ 已回傳', row.sourceFile, ...unionHeaders.map(h => cellMap[h] ?? '')]);
+                    keysOf(row).forEach((k, i) => { cellMap[k] = row.cells[i] ?? ''; });
+                    exportData.push([standardFund, '✅ 已回傳', row.sourceFile, ...unionHeaders.map(h => cellMap[h.key] ?? '')]);
                 });
             } else {
                 exportData.push([standardFund, '❌ 未回傳/無資料', '-', ...unionHeaders.map(() => '')]);
@@ -487,7 +559,6 @@ const ExcelViewer = (() => {
         for (let idx = totalSkipCount; idx < jsonData.length; idx++) {
             const row = jsonData[idx];
             if (!row) continue;
-            if (rowProps[startRow + idx] && rowProps[startRow + idx].hidden) continue;
 
             const newRow = visibleCols.map(c => row[c] !== undefined ? String(row[c]).trim() : '');
             if (newRow.every(val => val === '')) continue; // 全空列一律略過
@@ -495,6 +566,8 @@ const ExcelViewer = (() => {
                 const rowText = newRow.join(' ').toLowerCase();
                 if (keywords.some(k => rowText.includes(k))) continue;
             }
+            // 隱藏列先留著並做記號；彙整時只有「自己的基金只出現在隱藏列，而且有填數字」才會用到
+            newRow.hiddenRow = !!(rowProps[startRow + idx] && rowProps[startRow + idx].hidden);
             result.push(newRow);
         }
 
